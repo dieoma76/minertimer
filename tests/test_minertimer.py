@@ -459,6 +459,16 @@ class RetainedSettingsTests(unittest.TestCase):
         for key in ("bonus_minutes", "bonus_15", "stop_now"):
             self.assertFalse(cfgs["minertimer_%s_kid_%s" % (bridge.host, key)].get("retain"), key)
 
+    def test_values_stay_visible_while_mac_sleeps(self, _):
+        bridge, timer, _ = self._bridge()
+        bridge.publish_discovery()
+        cfgs = {c.args[0].split("/")[-2]: c.args[1] for c in bridge.client.publish.call_args_list
+                if c.args[0].endswith("/config")}
+        for key in ("used", "remaining", "allowed", "status", "weekday_minutes", "enabled", "curfew", "online"):
+            self.assertNotIn("availability_topic", cfgs["minertimer_%s_kid_%s" % (bridge.host, key)], key)
+        for key in ("playing", "bonus_minutes", "bonus_15", "stop_now"):
+            self.assertIn("availability_topic", cfgs["minertimer_%s_kid_%s" % (bridge.host, key)], key)
+
 
 class LanguageTests(unittest.TestCase):
     def test_detect_language(self):

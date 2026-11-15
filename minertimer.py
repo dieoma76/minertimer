@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "2.3.2"
+VERSION = "2.4.0"
 
 DEFAULT_CONFIG = "/Library/Application Support/minertimer/minertimer.conf"
 DEFAULT_STATE_DIR = "/var/db/minertimer"
@@ -62,7 +62,7 @@ STRINGS = {
         "day_free": "frei", "day_school": "Schultag",
         "model": "Minecraft-Zeitlimit",
         "e_used": "Spielzeit heute", "e_remaining": "Restzeit heute", "e_allowed": "Erlaubt heute",
-        "e_status": "Status", "e_day_type": "Tagesart", "e_playing": "spielt gerade",
+        "e_status": "Status", "e_online": "Mac erreichbar", "e_day_type": "Tagesart", "e_playing": "spielt gerade",
         "e_running": "Minecraft läuft", "e_weekday": "Limit Schultag",
         "e_weekend": "Limit freier Tag", "e_bonus": "Bonus heute", "e_bonus_15": "+15 min Bonus",
         "e_stop": "Stop jetzt", "e_enabled": "Limit aktiv", "e_curfew": "Sperrzeit",
@@ -86,7 +86,7 @@ STRINGS = {
         "day_free": "free day", "day_school": "school day",
         "model": "Minecraft time limit",
         "e_used": "Played today", "e_remaining": "Remaining today", "e_allowed": "Allowed today",
-        "e_status": "Status", "e_day_type": "Day type", "e_playing": "Playing now",
+        "e_status": "Status", "e_online": "Mac online", "e_day_type": "Day type", "e_playing": "Playing now",
         "e_running": "Minecraft running", "e_weekday": "Limit school day",
         "e_weekend": "Limit free day", "e_bonus": "Bonus today", "e_bonus_15": "+15 min bonus",
         "e_stop": "Stop now", "e_enabled": "Limit active", "e_curfew": "Curfew",
@@ -988,16 +988,21 @@ class HomeAssistantBridge:
             st = "%s/%s/state" % (self.base, u)
             setp = "%s/%s/set/" % (self.base, u)
 
+            # Values stay visible (last known, retained state) while the Mac sleeps.
+            # Only live values and commands that are not retained need the Mac online.
+            live = ("playing", "running", "account", "bonus_minutes", "bonus_15", "stop_now")
+
             def ent(component, key, name, extra):
                 uid = "minertimer_%s_%s_%s" % (self.host, u, key)
                 cfgd = {
                     "name": "%s %s" % (label, name),
                     "unique_id": uid,
                     "object_id": uid,
-                    "availability_topic": self.avail,
                     "state_topic": st,
                     "device": self.device(),
                 }
+                if key in live:
+                    cfgd["availability_topic"] = self.avail
                 cfgd.update(extra)
                 self.client.publish("%s/%s/%s/config" % (p, component, uid), cfgd, retain=True)
 
@@ -1010,6 +1015,10 @@ class HomeAssistantBridge:
             ent("sensor", "allowed", tx["e_allowed"], {
                 "value_template": "{{ value_json.allowed_min }}", "unit_of_measurement": "min",
                 "icon": "mdi:calendar-clock"})
+            ent("binary_sensor", "online", tx["e_online"], {
+                "state_topic": self.avail, "value_template": "{{ value }}",
+                "payload_on": "online", "payload_off": "offline",
+                "device_class": "connectivity", "entity_category": "diagnostic"})
             ent("sensor", "status", tx["e_status"], {
                 "value_template": "{{ value_json.status }}", "icon": "mdi:information-outline"})
             ent("sensor", "day_type", tx["e_day_type"], {
