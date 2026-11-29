@@ -1,7 +1,10 @@
 /*
  * spielzeit-balken-card
- * Tagesbalken (Maximum pro Tag) aus der Langzeitstatistik, freie Zeitraumwahl,
- * heutiger Tag mit Live-Wert in anderer Farbe, Wochenenden gruen, nur ganze Zahlen.
+ * Tagesbalken eines Tageszaehlers, der um Mitternacht auf 0 springt. Freie Zeitraumwahl,
+ * heutiger Tag in anderer Farbe, Wochenenden gruen, nur ganze Zahlen.
+ * Vergangene Tage: Stundenwerte der Langzeitstatistik, ohne den Wert vom Vortag, der nach
+ * Mitternacht (oder beim ersten Aufwachen des Macs) noch kurz gemeldet wird.
+ * Heute und gestern: letzte Meldung des Tages aus dem Verlauf, stimmt auch im Schlaf.
  * Zeichnet in echter Pixelbreite (Schrift bleibt auf dem Handy gut lesbar).
  */
 (() => {
@@ -29,6 +32,54 @@
     return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
   };
 
+  const startOfToday = () => { const t = new Date(); return new Date(t.getFullYear(), t.getMonth(), t.getDate()); };
+  const isNum = s => s != null && s !== '' && Number.isFinite(Number(s));
+  const LOOKBACK = 31;  // Tage vor dem Zeitraum, um den Wert vom Vortag zu kennen
+
+  // Tageswerte aus Stundenwerten [{start, min, max}] (aufsteigend)
+  function dayTotals(rows) {
+    const days = new Map();
+    rows.forEach(b => {
+      if (b.max == null || b.min == null) return;
+      const key = ymd(new Date(b.start));
+      if (!days.has(key)) days.set(key, []);
+      days.get(key).push(b);
+    });
+    const same = (a, b) => Math.abs(a - b) < 0.05;
+    const out = {};
+    let carry = null;  // letzter gemeldeter Wert der Tage davor
+    days.forEach((hours, key) => {
+      let v = 0;
+      let reset = !carry;  // ohne alten Wert ist alles von heute
+      hours.forEach(b => {
+        if (reset) {
+          v = Math.max(v, b.max);
+        } else if (same(b.min, carry) && same(b.max, carry)) {
+          // nur der alte Wert, der Zaehler wurde noch nicht zurueckgesetzt
+        } else {
+          // in dieser Stunde zurueckgesetzt: ist max der alte Wert, zaehlt er nicht
+          v = same(b.max, carry) ? b.min : b.max;
+          reset = true;
+        }
+      });
+      out[key] = v;
+      if (reset) carry = v;
+    });
+    return out;
+  }
+
+  // Letzte Meldung je Tag aus dem Verlauf [{s, lu|lc}] -> {tag: {t, v}}
+  function lastPerDay(states) {
+    const out = {};
+    states.forEach(x => {
+      const t = (x.lu || x.lc) * 1000;
+      if (!t || !isNum(x.s)) return;
+      const key = ymd(new Date(t));
+      if (!out[key] || t >= out[key].t) out[key] = { t, v: Number(x.s) };
+    });
+    return out;
+  }
+
   class SpielzeitBalkenCard extends HTMLElement {
     setConfig(c) {
       if (!c.entity) throw new Error('entity fehlt');
@@ -38,6 +89,9 @@
       this._to = today;
       this._from = addDays(today, -((c.default_days || 7) - 1));
       this._map = {};
+      this._last = {};       // letzte bekannte Meldung je Tag
+      this._histOk = false;
+      this._day = ymd(today);
       this._tok = 0;
       this._built = false;
       this._loaded = false;
@@ -48,16 +102,56 @@
     set hass(h) {
       this._hass = h;
       if (!this._built) this._build();
+      const st = h.states[this._cfg.entity];
+      const s = st ? st.state : null;
+      const changed = s !== this._lastState;
+      const awake = isNum(s) !== isNum(this._lastState);
+      this._lastState = s;
+      this._noteLive(st);
       if (!this._loaded) {
         this._loaded = true;
         this._load();
-        return;
-      }
-      const st = h.states[this._cfg.entity];
-      const s = st ? st.state : null;
-      if (s !== this._lastState) {
-        this._lastState = s;
+      } else if (this._checkDay()) {
+        // neuer Tag, wird schon neu geladen
+      } else if (changed) {
         this._draw();
+        if (awake) this._load(true);  // Mac eingeschlafen oder aufgewacht
+      }
+    }
+
+    // Live-Wert merken. Er gilt fuer den Tag, an dem er gemeldet wurde.
+    _noteLive(st) {
+      if (!st || !isNum(st.state)) return;
+      const t = new Date(st.last_updated || st.last_changed).getTime();
+      if (!t) return;
+      const key = ymd(new Date(t));
+      if (!this._last[key] || t >= this._last[key].t) this._last[key] = { t, v: Number(st.state) };
+    }
+
+    _checkDay() {
+      const today = startOfToday();
+      if (!this._loaded || ymd(today) === this._day) return false;
+      if (ymd(this._to) === this._day) {  // Zeitraum bis heute wandert mit
+        const n = Math.round((this._to - this._from) / 86400000);
+        this._to = today;
+        this._from = addDays(today, -n);
+      }
+      this._day = ymd(today);
+      this._load(true);
+      // noch einmal, wenn auch die letzten Meldungen von gestern gespeichert sind
+      setTimeout(() => { if (this.isConnected) this._load(true); }, 60000);
+      return true;
+    }
+
+    connectedCallback() {
+      this._onVisible = () => {
+        if (document.visibilityState === 'visible' && this._loaded && !this._checkDay()) this._load(true);
+      };
+      document.addEventListener('visibilitychange', this._onVisible);
+      this._timer = setInterval(() => this._checkDay(), 15000);
+      if (this._built && this._loaded) {  // Karte wird wieder angezeigt
+        this._observe();
+        this._onVisible();
       }
     }
 
@@ -65,6 +159,8 @@
 
     disconnectedCallback() {
       if (this._ro) this._ro.disconnect();
+      document.removeEventListener('visibilitychange', this._onVisible);
+      clearInterval(this._timer);
     }
 
     _build() {
@@ -139,7 +235,13 @@
       r.getElementById('from').addEventListener('change', onDate);
       r.getElementById('to').addEventListener('change', onDate);
 
-      // Bei Breitenaenderung (Drehen, Fenstergroesse) neu zeichnen
+      this._observe();
+    }
+
+    // Bei Breitenaenderung (Drehen, Fenstergroesse) neu zeichnen
+    _observe() {
+      const r = this.shadowRoot;
+      if (this._ro) this._ro.disconnect();
       if (window.ResizeObserver) {
         this._ro = new ResizeObserver(() => {
           const w = r.querySelector('.chart').clientWidth;
@@ -158,28 +260,44 @@
       this.shadowRoot.querySelector('.legend').innerHTML = '';
     }
 
-    async _load() {
+    // quiet: im Hintergrund, die bisherige Anzeige bleibt so lange stehen
+    async _load(quiet) {
       const tok = ++this._tok;
       const from = this._from, to = this._to;
       this._syncControls();
-      this._msg('Lade …');
-      try {
-        const res = await this._hass.callWS({
+      if (!quiet || !this._hasData) this._msg('Lade …');
+      const id = this._cfg.entity;
+      const [stats, hist] = await Promise.all([
+        this._hass.callWS({
           type: 'recorder/statistics_during_period',
-          start_time: from.toISOString(),
+          start_time: addDays(from, -LOOKBACK).toISOString(),
           end_time: addDays(to, 1).toISOString(),
-          statistic_ids: [this._cfg.entity],
-          period: 'day',
-          types: ['max'],
-        });
-        if (tok !== this._tok) return;
-        const map = {};
-        (res[this._cfg.entity] || []).forEach(r => { map[ymd(new Date(r.start))] = r.max; });
-        this._map = map;
-        this._draw();
-      } catch (e) {
-        if (tok === this._tok) this._msg('Fehler beim Laden: ' + (e.message || e));
+          statistic_ids: [id],
+          period: 'hour',
+          types: ['min', 'max'],
+        }).catch(e => ({ error: e })),
+        this._hass.callWS({
+          type: 'history/history_during_period',
+          start_time: addDays(startOfToday(), -1).toISOString(),
+          entity_ids: [id],
+          include_start_time_state: false,
+          significant_changes_only: false,
+          minimal_response: true,
+          no_attributes: true,
+        }).catch(e => ({ error: e })),
+      ]);
+      if (tok !== this._tok) return;
+      if (stats.error) {
+        if (!this._hasData) this._msg('Fehler beim Laden: ' + (stats.error.message || stats.error));
+        return;
       }
+      this._map = dayTotals(stats[id] || []);
+      this._histOk = !hist.error;
+      const last = hist.error ? {} : lastPerDay(hist[id] || []);
+      Object.keys(last).forEach(k => {
+        if (!this._last[k] || last[k].t >= this._last[k].t) this._last[k] = last[k];
+      });
+      this._draw();
     }
 
     _syncControls() {
@@ -204,8 +322,7 @@
       const chartEl = r.querySelector('.chart');
       const t0 = new Date();
       const todayKey = ymd(new Date(t0.getFullYear(), t0.getMonth(), t0.getDate()));
-      const st = this._hass && this._hass.states[this._cfg.entity];
-      const live = st && st.state !== 'unavailable' && st.state !== 'unknown' ? Number(st.state) : NaN;
+      const yesterdayKey = ymd(addDays(startOfToday(), -1));
 
       const color = this._cfg.color || '#4c6ed7';
       const todayColor = this._cfg.today_color || '#ff9800';
@@ -216,7 +333,9 @@
       for (let d = new Date(this._from); d <= this._to; d = addDays(d, 1)) {
         const key = ymd(d);
         let v = this._map[key];
-        if (key === todayKey && !isNaN(live)) v = live;
+        const recent = key === todayKey || (this._histOk && key === yesterdayKey);
+        if (recent && this._last[key]) v = this._last[key].v;
+        else if (key === todayKey && this._histOk) v = 0;  // heute noch nichts gemeldet
         days.push({ date: d, key, v: v == null ? null : Number(v) });
       }
       const n = days.length;
@@ -311,6 +430,6 @@
   window.customCards.push({
     type: 'spielzeit-balken-card',
     name: 'Spielzeit Balken',
-    description: 'Tagesbalken aus der Langzeitstatistik mit freier Zeitraumwahl',
+    description: 'Tagesbalken eines Tageszählers mit freier Zeitraumwahl',
   });
 })();
