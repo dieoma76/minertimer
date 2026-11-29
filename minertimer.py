@@ -30,8 +30,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 DEFAULT_CONFIG = "/Library/Application Support/minertimer/minertimer.conf"
 DEFAULT_STATE_DIR = "/var/db/minertimer"
@@ -62,7 +63,7 @@ STRINGS = {
         "day_free": "frei", "day_school": "Schultag",
         "model": "Minecraft-Zeitlimit",
         "e_used": "Spielzeit heute", "e_remaining": "Restzeit heute", "e_allowed": "Erlaubt heute",
-        "e_status": "Status", "e_online": "Mac erreichbar", "e_day_type": "Tagesart", "e_playing": "spielt gerade",
+        "e_status": "Status", "e_online": "Mac erreichbar", "e_data": "Datenstand", "e_day_type": "Tagesart", "e_playing": "spielt gerade",
         "e_running": "Minecraft läuft", "e_weekday": "Limit Schultag",
         "e_weekend": "Limit freier Tag", "e_bonus": "Bonus heute", "e_bonus_15": "+15 min Bonus",
         "e_stop": "Stop jetzt", "e_enabled": "Limit aktiv", "e_curfew": "Sperrzeit",
@@ -86,7 +87,7 @@ STRINGS = {
         "day_free": "free day", "day_school": "school day",
         "model": "Minecraft time limit",
         "e_used": "Played today", "e_remaining": "Remaining today", "e_allowed": "Allowed today",
-        "e_status": "Status", "e_online": "Mac online", "e_day_type": "Day type", "e_playing": "Playing now",
+        "e_status": "Status", "e_online": "Mac online", "e_data": "Data from", "e_day_type": "Day type", "e_playing": "Playing now",
         "e_running": "Minecraft running", "e_weekday": "Limit school day",
         "e_weekend": "Limit free day", "e_bonus": "Bonus today", "e_bonus_15": "+15 min bonus",
         "e_stop": "Stop now", "e_enabled": "Limit active", "e_curfew": "Curfew",
@@ -418,6 +419,9 @@ class Store:
 
 _MISSING = object()
 
+# Settings whose target value lives (retained) on the broker, see HomeAssistantBridge
+SETTING_KEYS = ("weekday_minutes", "weekend_minutes", "enabled", "curfew")
+
 
 def setting_payload(key, value):
     """Value as Home Assistant sends it on the set topic."""
@@ -426,6 +430,16 @@ def setting_payload(key, value):
     if key == "curfew":
         return value or "-"
     return str(value)
+
+
+def parse_bonus(payload):
+    """Bonus message {"id", "date", "minutes"}: today's total bonus."""
+    try:
+        d = json.loads(payload)
+        return {"id": str(d["id"])[:64], "date": dt.date.fromisoformat(d["date"]),
+                "minutes": max(0, min(24 * 60, int(d["minutes"])))}
+    except (KeyError, TypeError, OverflowError) as e:
+        raise ValueError("invalid bonus message (%s)" % e)
 
 
 class Timer:
@@ -489,6 +503,7 @@ class Timer:
                       user, key, value)
             return True
         self.file_won.pop((user, key), None)
+        self.to_sync.pop((user, key), None)
         self.store.overrides(user)[key] = {"value": value, "base": self.cfg.users[user][key]}
         log.info("%s: %s set to %r (Home Assistant)", user, key, value)
         self.store.save()
@@ -509,6 +524,33 @@ class Timer:
         st["warned"] = [w for w in st["warned"] if w * 60 >= self.remaining(user, st)]
         log.info("%s: bonus today is now %d min", user, st["bonus"] // 60)
         self.store.save()
+        return True
+
+    def bonus_minutes(self, user):
+        return round(self.store.user(user, self.today())["bonus"] / 60)
+
+    def mark_bonus(self, user, msg_id):
+        """Remembers a bonus message, so it is never applied (again)."""
+        st = self.store.user(user, self.today())
+        st["bonus_ids"] = (st.get("bonus_ids", []) + [msg_id])[-50:]
+
+    def apply_bonus(self, user, msg_id, minutes):
+        """Sets today's total bonus from a retained message, once per message id.
+
+        Only the difference to the current bonus counts. After "stop now", a higher
+        total therefore grants exactly the added minutes, a lower one unblocks nothing."""
+        st = self.store.user(user, self.today())
+        if msg_id in st.get("bonus_ids", []):
+            return False
+        self.mark_bonus(user, msg_id)
+        diff = minutes - self.bonus_minutes(user)
+        if diff > 0:
+            self.set_bonus(user, diff, add=True)   # saves the state
+        else:
+            if diff < 0:
+                st["bonus"] = max(0.0, minutes * 60.0)
+                log.info("%s: bonus today is now %d min", user, st["bonus"] // 60)
+            self.store.save()
         return True
 
     # ---- calculations ----
@@ -735,6 +777,11 @@ class Timer:
             "day_type": tx["day_free"] if self.cfg.is_free_day(day) else tx["day_school"],
             "status": status,
             "account": ", ".join(accounts) or "-",
+            # for calculating the remaining time in Home Assistant while the Mac sleeps
+            "date": st["date"],
+            "forfeit_min": round(st.get("forfeit", 0.0) / 60, 1),
+            "stopped": bool(st.get("stopped")),
+            "holidays": [[a.isoformat(), b.isoformat()] for a, b in self.cfg.holidays if b >= day],
         }
 
 
@@ -922,6 +969,14 @@ def computer_name():
 
 
 class HomeAssistantBridge:
+    """Connects the timer to Home Assistant.
+
+    Settings and today's bonus live as retained messages on their set topics. Home
+    Assistant reads them from there, so they can be seen and changed while the Mac
+    sleeps. minertimer applies them when it connects. It fills in missing or outdated
+    values only after all retained messages have arrived: after subscribing it sends
+    itself a marker, which the broker delivers after them."""
+
     def __init__(self, cfg, timer):
         self.cfg = cfg
         self.timer = timer
@@ -933,6 +988,10 @@ class HomeAssistantBridge:
         self.next_try = 0.0
         self.backoff = 10.0
         self.last_published = {}
+        self.marker = None       # marker sent after subscribing
+        self.ready = False       # marker came back, retained messages are known
+        self.broker = {}         # (user, key) -> setting payload on the broker
+        self.bonus_msg = {}      # user -> bonus message on the broker
         self.quiet_until = 0.0   # reconnects after sleep are logged at debug level only
 
     def _new_client(self):
@@ -952,11 +1011,19 @@ class HomeAssistantBridge:
         self.client = self._new_client()
         quiet = time.time() < self.quiet_until
         try:
+            self.ready = False
+            self.broker = {}
+            self.bonus_msg = {}
+            self.last_published = {}
             self.client.connect()
-            self.client.publish(self.avail, "online", retain=True)
+            # fresh values first: "online" makes Home Assistant show the last state,
+            # which may still be from yesterday
+            self.publish_snapshots()
             self.publish_discovery(quiet=quiet)
             self.client.subscribe([self.base + "/+/set/+", "%s/status" % self.cfg.mqtt["discovery_prefix"]])
-            self.last_published = {}
+            self.marker = uuid.uuid4().hex
+            self.client.publish(self.base + "/bridge/set/ready", self.marker)
+            self.client.publish(self.avail, "online", retain=True)
             self.backoff = 10.0
             self.quiet_until = 0.0
             log.log(logging.DEBUG if quiet else logging.INFO, "MQTT connected to %s:%s as %s",
@@ -988,9 +1055,9 @@ class HomeAssistantBridge:
             st = "%s/%s/state" % (self.base, u)
             setp = "%s/%s/set/" % (self.base, u)
 
-            # Values stay visible (last known, retained state) while the Mac sleeps.
-            # Only live values and commands that are not retained need the Mac online.
-            live = ("playing", "running", "account", "bonus_minutes", "bonus_15", "stop_now")
+            # Settings and bonus are read from their retained set topics and always available.
+            # Measured values need the Mac online: old ones must not get into the statistics.
+            always = SETTING_KEYS + ("bonus_minutes", "online", "data")
 
             def ent(component, key, name, extra):
                 uid = "minertimer_%s_%s_%s" % (self.host, u, key)
@@ -1001,7 +1068,7 @@ class HomeAssistantBridge:
                     "state_topic": st,
                     "device": self.device(),
                 }
-                if key in live:
+                if key not in always:
                     cfgd["availability_topic"] = self.avail
                 cfgd.update(extra)
                 self.client.publish("%s/%s/%s/config" % (p, component, uid), cfgd, retain=True)
@@ -1019,6 +1086,14 @@ class HomeAssistantBridge:
                 "state_topic": self.avail, "value_template": "{{ value }}",
                 "payload_on": "online", "payload_off": "offline",
                 "device_class": "connectivity", "entity_category": "diagnostic"})
+            ent("sensor", "data", tx["e_data"], {
+                "value_template": "{{ value_json.date }}",
+                "json_attributes_topic": st,
+                "json_attributes_template":
+                    "{{ {'used_min': value_json.used_min, 'bonus_minutes': value_json.bonus_minutes,"
+                    " 'forfeit_min': value_json.forfeit_min, 'stopped': value_json.stopped,"
+                    " 'holidays': value_json.holidays} | tojson }}",
+                "icon": "mdi:database-clock", "entity_category": "diagnostic"})
             ent("sensor", "status", tx["e_status"], {
                 "value_template": "{{ value_json.status }}", "icon": "mdi:information-outline"})
             ent("sensor", "day_type", tx["e_day_type"], {
@@ -1034,26 +1109,32 @@ class HomeAssistantBridge:
             for key, name in (("weekday_minutes", tx["e_weekday"]),
                               ("weekend_minutes", tx["e_weekend"])):
                 ent("number", key, name, {
-                    "value_template": "{{ value_json.%s }}" % key,
+                    "state_topic": setp + key,
                     "command_topic": setp + key, "retain": True, "min": 0, "max": 600, "step": 5,
                     "mode": "box", "unit_of_measurement": "min", "icon": "mdi:timer-cog",
                     "entity_category": "config"})
             ent("number", "bonus_minutes", tx["e_bonus"], {
-                "value_template": "{{ value_json.bonus_minutes }}",
-                "command_topic": setp + "bonus_minutes", "min": 0, "max": 300, "step": 5,
+                "state_topic": setp + "bonus",
+                "value_template": "{{ value_json.minutes if value_json.date == "
+                                  "now().date() | string else 0 }}",
+                # the date limits it to today, the id makes sure it is applied only once
+                "command_topic": setp + "bonus", "retain": True,
+                "command_template": "{{ {'id': now().isoformat(), 'date': now().date() | string,"
+                                    " 'minutes': value | int} | tojson }}", "min": 0, "max": 300, "step": 5,
                 "mode": "box", "unit_of_measurement": "min", "icon": "mdi:gift"})
             ent("button", "bonus_15", tx["e_bonus_15"], {
                 "command_topic": setp + "add_bonus", "payload_press": "15", "icon": "mdi:plus-circle"})
             ent("button", "stop_now", tx["e_stop"], {
                 "command_topic": setp + "stop_now", "payload_press": "STOP", "icon": "mdi:stop-circle"})
             ent("switch", "enabled", tx["e_enabled"], {
-                "value_template": "{{ value_json.enabled }}",
+                "state_topic": setp + "enabled",
                 "command_topic": setp + "enabled", "retain": True,
                 "payload_on": "ON", "payload_off": "OFF",
                 "state_on": "ON", "state_off": "OFF", "icon": "mdi:shield-lock",
                 "entity_category": "config"})
             ent("text", "curfew", tx["e_curfew"], {
-                "value_template": "{{ value_json.curfew }}",
+                "state_topic": setp + "curfew",
+                "value_template": "{{ '' if value == '-' else value }}",
                 "command_topic": setp + "curfew", "retain": True,
                 # an empty retained message would delete it, so "no curfew" is sent as "-"
                 "command_template": "{{ value if value else '-' }}", "min": 0, "max": 11,
@@ -1076,14 +1157,28 @@ class HomeAssistantBridge:
         # minertimer/<host>/<user>/set/<key>
         if len(parts) != 5 or parts[3] != "set":
             return
+        key, value = parts[4], payload.strip()
+        if parts[2:] == ["bridge", "set", "ready"]:
+            if value == self.marker:
+                self.ready = True
+            return
         user = self.users_by_slug().get(parts[2])
         if not user:
             return
-        key, value = parts[4], payload.strip()
         if not value:
-            return  # a deleted retained message, not a command
+            # a deleted retained message, not a command; the value is filled in again
+            self.broker.pop((user, key), None)
+            if key == "bonus":
+                self.bonus_msg.pop(user, None)
+            return
+        if key in SETTING_KEYS:
+            self.broker[(user, key)] = value
         try:
-            if key == "bonus_minutes":
+            if key == "bonus":
+                self.bonus_msg.pop(user, None)
+                self.bonus_msg[user] = parse_bonus(value)
+                self.apply_bonus(user)
+            elif key == "bonus_minutes":
                 self.timer.set_bonus(user, float(value))
             elif key == "add_bonus":
                 self.timer.set_bonus(user, float(value or 15), add=True)
@@ -1098,32 +1193,60 @@ class HomeAssistantBridge:
             log.warning("Invalid value from Home Assistant for %s/%s: %r (%s)", user, key, value, e)
         self.last_published.pop(user, None)  # publish state right away
 
-    def sync_settings(self):
-        """Puts file values that replaced a Home Assistant value on the broker."""
-        for (user, key), value in list(self.timer.to_sync.items()):
-            try:
-                self.client.publish("%s/%s/set/%s" % (self.base, slug(user), key),
-                                    setting_payload(key, value), retain=True)
-            except Exception as e:
-                log.warning("MQTT publish failed: %s", e)
-                return
-            del self.timer.to_sync[(user, key)]
+    def apply_bonus(self, user):
+        msg = self.bonus_msg.get(user)
+        if msg and msg["date"] == self.timer.today():
+            self.timer.apply_bonus(user, msg["id"], msg["minutes"])
 
-    def publish_states(self, force=False):
-        if not (self.client and self.client.connected):
-            return
-        self.sync_settings()
+    def sync_settings(self):
+        """Puts the effective settings on the broker where they are missing or differ,
+        e.g. after the config file won or Home Assistant sent an invalid value."""
+        for user in self.timer.cfg.users:
+            for key in SETTING_KEYS:
+                want = setting_payload(key, self.timer.setting(user, key))
+                if self.broker.get((user, key)) != want:
+                    self.client.publish("%s/%s/set/%s" % (self.base, slug(user), key),
+                                        want, retain=True)
+                    self.broker[(user, key)] = want
+                self.timer.to_sync.pop((user, key), None)
+
+    def sync_bonus(self):
+        """Puts today's bonus on the broker if another day or another value is there."""
+        today = self.timer.today()
+        for user in self.timer.cfg.users:
+            msg = self.bonus_msg.get(user)
+            if msg and msg["date"] == today + dt.timedelta(days=1):
+                continue  # Home Assistant's clock is already past midnight, applied below then
+            self.apply_bonus(user)
+            minutes = self.timer.bonus_minutes(user)
+            if msg and msg["date"] == today and msg["minutes"] == minutes:
+                continue
+            new = {"id": uuid.uuid4().hex, "date": today, "minutes": minutes}
+            self.timer.mark_bonus(user, new["id"])
+            self.timer.store.save()
+            self.client.publish("%s/%s/set/bonus" % (self.base, slug(user)),
+                                dict(new, date=today.isoformat()), retain=True)
+            self.bonus_msg[user] = new
+
+    def publish_snapshots(self, force=False):
         now = time.time()
         for user, snap in self.timer.snapshot.items():
             prev = self.last_published.get(user)
             if not force and prev and prev[1] == snap and now - prev[0] < 300:
                 continue
-            try:
-                self.client.publish("%s/%s/state" % (self.base, slug(user)), snap, retain=True)
-                self.last_published[user] = (now, dict(snap))
-            except Exception as e:
-                log.warning("MQTT publish failed: %s", e)
-                return
+            self.client.publish("%s/%s/state" % (self.base, slug(user)), snap, retain=True)
+            self.last_published[user] = (now, dict(snap))
+
+    def publish_states(self, force=False):
+        if not (self.client and self.client.connected):
+            return
+        try:
+            if self.ready:
+                self.sync_settings()
+                self.sync_bonus()
+            self.publish_snapshots(force)
+        except Exception as e:
+            log.warning("MQTT publish failed: %s", e)
 
     def wait(self, seconds):
         if self.client and self.client.connected:

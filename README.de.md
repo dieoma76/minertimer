@@ -85,11 +85,14 @@ Beispiel-Dashboard mit den Entitäten als Kacheln:
 
 Werte, die in Home Assistant geändert werden, gelten, bis derselbe Wert in der Konfigurationsdatei geändert wird. Dann gewinnt wieder die Datei. Ist Home Assistant oder der Broker nicht erreichbar, läuft das Limit mit den zuletzt bekannten Werten weiter.
 
-Die Einstellungen (Limit aktiv, Limit Schultag, Limit freier Tag, Sperrzeit) speichert der Broker (retained). Schläft der Mac gerade, übernimmt minertimer eine Änderung beim Aufwachen. Bonus heute und die Tasten gelten nur für den Moment und werden nicht gespeichert. Solange der Mac schläft, zeigt Home Assistant die zuletzt bekannten Werte. Nur Live-Werte (spielt gerade, läuft, Konto), Bonus und Tasten sind dann nicht verfügbar. Der Sensor „Mac erreichbar“ zeigt, ob der Mac wach ist.
+Einstellungen (Limit aktiv, Limit Schultag, Limit freier Tag, Sperrzeit) und „Bonus heute“ speichert der Broker (retained). Du kannst sie **auch bei schlafendem Mac sehen und ändern**. minertimer übernimmt sie beim Aufwachen. Ein Bonus gilt nur für seinen Tag und wird nur einmal angewendet. Nach „Stop jetzt“ gibt ein höherer Bonus genau die zusätzlichen Minuten frei. Die Tasten werden nicht gespeichert und sind im Schlaf nicht verfügbar, ebenso gemessene Werte wie die Spielzeit (so kommen im Schlaf keine alten Werte dazu). „Mac erreichbar“ zeigt, ob der Mac wach ist.
+
+Soll die Restzeit und Spielzeit auch im Schlaf sichtbar sein, lege in Home Assistant zwei Template-Sensor-Helfer mit [`remaining.jinja`](homeassistant/remaining.jinja) und [`played.jinja`](homeassistant/played.jinja) an. Damit „Bonus heute“ auch im Schlaf um Mitternacht auf 0 springt, setzt eine Automation um 00:00 Uhr die Entität mit `number.set_value` auf 0.
 
 MQTT-Themen:
 - Zustand: `minertimer/<mac>/<kind>/state` (JSON, retained)
 - Befehle: `minertimer/<mac>/<kind>/set/<feld>`
+- Bonus heute: `…/set/bonus` (JSON `{"id", "date", "minutes"}`, Gesamtbonus des Tages, retained)
 - Verfügbarkeit: `minertimer/<mac>/status`
 
 ## Grenzen

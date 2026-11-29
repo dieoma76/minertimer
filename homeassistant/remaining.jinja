@@ -1,0 +1,37 @@
+{# Remaining time today, also while the Mac sleeps. State of a template sensor helper (unit: min).
+   Adjust the entity ids. The result matches minertimer's own calculation. #}
+{% set data = 'sensor.minertimer_my_mac_kid_data_from' %}
+{% set weekday_limit = 'number.minertimer_my_mac_kid_limit_school_day' %}
+{% set weekend_limit = 'number.minertimer_my_mac_kid_limit_free_day' %}
+{% set bonus_today = 'number.minertimer_my_mac_kid_bonus_today' %}
+{% set curfew = 'text.minertimer_my_mac_kid_curfew' %}
+{% set today = now().date() | string %}
+{% set same_day = states(data) == today %}
+{% set ns = namespace(free=now().weekday() >= 5) %}
+{% for a, b in state_attr(data, 'holidays') or [] %}
+  {% if a <= today <= b %}{% set ns.free = true %}{% endif %}
+{% endfor %}
+{% set bonus = states(bonus_today) | float(0) %}
+{% set limit = states(weekend_limit if ns.free else weekday_limit) | float(0) %}
+{% set used = state_attr(data, 'used_min') | float(0) if same_day else 0 %}
+{% set forfeit = state_attr(data, 'forfeit_min') | float(0) if same_day else 0 %}
+{% set added = bonus - (state_attr(data, 'bonus_minutes') | float(0)) if same_day else 0 %}
+{% if same_day and state_attr(data, 'stopped') and added > 0 %}
+  {% set ns.rem = added %}
+{% else %}
+  {% set ns.rem = [limit + bonus - forfeit, 0] | max - used %}
+{% endif %}
+{% set parts = states(curfew).split('-') %}
+{% if parts | length == 2 and ':' in parts[0] and ':' in parts[1] %}
+  {% set start = parts[0].split(':')[0] | int * 60 + parts[0].split(':')[1] | int %}
+  {% set end = parts[1].split(':')[0] | int * 60 + parts[1].split(':')[1] | int %}
+  {% set cur = now().hour * 60 + now().minute + now().second / 60 %}
+  {% if start != end %}
+    {% if (start < end and start <= cur < end) or (start > end and (cur >= start or cur < end)) %}
+      {% set ns.rem = 0 %}
+    {% else %}
+      {% set ns.rem = [ns.rem, (start - cur) % 1440] | min %}
+    {% endif %}
+  {% endif %}
+{% endif %}
+{{ [ns.rem, 0] | max | round(1) }}

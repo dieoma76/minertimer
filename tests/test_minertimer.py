@@ -3,6 +3,7 @@
 Aufruf: python3 -m unittest discover -s tests
 """
 import datetime as dt
+import json
 import os
 import pwd
 import signal
@@ -397,6 +398,7 @@ class RetainedSettingsTests(unittest.TestCase):
         timer, s, clock, store, path = make(conf)
         bridge = mt.HomeAssistantBridge(timer.cfg, timer)
         bridge.client = mock.Mock(connected=True)
+        bridge.ready = True
         return bridge, timer, path
 
     def _set(self, bridge, key, value):
@@ -456,18 +458,227 @@ class RetainedSettingsTests(unittest.TestCase):
                 if c.args[0].endswith("/config")}
         for key in ("enabled", "curfew", "weekday_minutes", "weekend_minutes"):
             self.assertTrue(cfgs["minertimer_%s_kid_%s" % (bridge.host, key)].get("retain"), key)
-        for key in ("bonus_minutes", "bonus_15", "stop_now"):
+        self.assertTrue(cfgs["minertimer_%s_kid_bonus_minutes" % bridge.host].get("retain"))
+        for key in ("bonus_15", "stop_now"):
             self.assertFalse(cfgs["minertimer_%s_kid_%s" % (bridge.host, key)].get("retain"), key)
 
-    def test_values_stay_visible_while_mac_sleeps(self, _):
+    def test_availability(self, _):
         bridge, timer, _ = self._bridge()
         bridge.publish_discovery()
         cfgs = {c.args[0].split("/")[-2]: c.args[1] for c in bridge.client.publish.call_args_list
                 if c.args[0].endswith("/config")}
-        for key in ("used", "remaining", "allowed", "status", "weekday_minutes", "enabled", "curfew", "online"):
+        for key in mt.SETTING_KEYS + ("bonus_minutes", "online", "data"):
             self.assertNotIn("availability_topic", cfgs["minertimer_%s_kid_%s" % (bridge.host, key)], key)
-        for key in ("playing", "bonus_minutes", "bonus_15", "stop_now"):
+        for key in ("used", "remaining", "allowed", "status", "playing", "bonus_15", "stop_now"):
             self.assertIn("availability_topic", cfgs["minertimer_%s_kid_%s" % (bridge.host, key)], key)
+        # settings are read from where they are written
+        for key in mt.SETTING_KEYS + ("bonus_minutes",):
+            c = cfgs["minertimer_%s_kid_%s" % (bridge.host, key)]
+            self.assertEqual(c["state_topic"], c["command_topic"], key)
+
+    def _published(self, bridge, key):
+        return [c.args[1] for c in bridge.client.publish.call_args_list
+                if c.args[0] == "%s/kid/set/%s" % (bridge.base, key)]
+
+    def test_nothing_filled_in_before_retained_messages_arrived(self, _):
+        bridge, timer, _ = self._bridge()
+        bridge.ready, bridge.marker = False, "abc"
+        bridge.publish_states()
+        self._set(bridge, "weekday_minutes", "75")
+        bridge.publish_states()
+        self.assertEqual(self._published(bridge, "weekday_minutes"), [])
+        self.assertEqual(self._published(bridge, "bonus"), [])
+        bridge.on_message(bridge.base + "/bridge/set/ready", "old marker")
+        self.assertFalse(bridge.ready)
+        bridge.on_message(bridge.base + "/bridge/set/ready", "abc")
+        bridge.publish_states()
+        self.assertEqual(timer.setting("kid", "weekday_minutes"), 75)
+        self.assertEqual(self._published(bridge, "weekday_minutes"), [])   # pending change kept
+        self.assertEqual(self._published(bridge, "enabled"), ["ON"])       # missing one filled in
+        self.assertEqual(self._published(bridge, "bonus")[0]["minutes"], 0)
+        bridge.client.publish.reset_mock()
+        bridge.publish_states()
+        self.assertEqual(self._published(bridge, "enabled"), [])
+        self.assertEqual(self._published(bridge, "bonus"), [])
+
+    def test_pending_change_beats_changed_file(self, _):
+        bridge, timer, path = self._bridge()
+        self._set(bridge, "weekday_minutes", "45")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace("weekday_minutes = 30", "weekday_minutes = 60"))
+        timer.cfg = mt.Config(path)
+        self.assertEqual(timer.setting("kid", "weekday_minutes"), 60)
+        self._set(bridge, "weekday_minutes", "75")   # changed while the Mac slept
+        bridge.publish_states()
+        self.assertEqual(timer.setting("kid", "weekday_minutes"), 75)
+        self.assertEqual(self._published(bridge, "weekday_minutes"), [])
+
+    def test_invalid_and_deleted_values_are_replaced(self, _):
+        bridge, timer, _ = self._bridge()
+        bridge.publish_states()
+        bridge.client.publish.reset_mock()
+        with self.assertLogs("minertimer", level="WARNING"):
+            self._set(bridge, "curfew", "99:99-07:00")
+        bridge.publish_states()
+        self.assertEqual(len(self._published(bridge, "curfew")), 1)
+        self._set(bridge, "enabled", "")
+        with self.assertLogs("minertimer", level="WARNING"):
+            self._set(bridge, "bonus", "nonsense")
+        bridge.publish_states()
+        self.assertEqual(self._published(bridge, "enabled"), ["ON"])
+        self.assertEqual(self._published(bridge, "bonus")[0]["minutes"], 0)
+
+
+TODAY = dt.date(2026, 11, 3)
+
+
+@mock.patch.object(pwd, "getpwnam", return_value=FAKE_PW)
+class RetainedBonusTests(unittest.TestCase):
+    _bridge = RetainedSettingsTests._bridge
+    _published = RetainedSettingsTests._published
+
+    def _start(self):
+        bridge, timer, _ = self._bridge()
+        self.day = TODAY
+        timer.today = lambda: self.day
+        return bridge, timer, timer.store
+
+    def _bonus(self, bridge, msg_id, minutes, day=TODAY):
+        bridge.on_message(bridge.base + "/kid/set/bonus",
+                          json.dumps({"id": msg_id, "date": day.isoformat(), "minutes": minutes}))
+
+    def _left(self, timer):
+        st = timer.store.user("kid", timer.today())
+        return max(0, timer.allowed("kid", st) / 60 - st["used"] / 60)
+
+    def test_applied_once_even_after_restart(self, _):
+        bridge, timer, store = self._start()
+        self._bonus(bridge, "a", 30)
+        self._bonus(bridge, "a", 30)
+        self.assertEqual(timer.bonus_minutes("kid"), 30)
+        timer.stop_now("kid")
+        timer.store = mt.Store(store.state_dir)   # restart
+        self._bonus(bridge, "a", 30)              # retained message delivered again
+        self.assertTrue(timer.store.user("kid", TODAY)["stopped"])
+        self.assertEqual(self._left(timer), 0)
+
+    def test_bonus_after_stop_grants_exactly_the_difference(self, _):
+        bridge, timer, _ = self._start()
+        timer.store.user("kid", TODAY)["used"] = 600.0
+        self._bonus(bridge, "a", 30)
+        timer.stop_now("kid")
+        self._bonus(bridge, "b", 20)              # less: stays blocked
+        self.assertEqual(self._left(timer), 0)
+        self._bonus(bridge, "c", 35)
+        self.assertEqual(self._left(timer), 15)
+
+    def test_other_day_is_ignored_and_replaced(self, _):
+        bridge, timer, _ = self._start()
+        self._bonus(bridge, "a", 30, TODAY - dt.timedelta(days=1))
+        self._bonus(bridge, "b", 30, TODAY + dt.timedelta(days=9))
+        bridge.publish_states()
+        self.assertEqual(timer.bonus_minutes("kid"), 0)
+        msg = self._published(bridge, "bonus")[-1]
+        self.assertEqual((msg["date"], msg["minutes"]), (TODAY.isoformat(), 0))
+
+    def test_clock_of_home_assistant_ahead_at_midnight(self, _):
+        bridge, timer, _ = self._start()
+        self._bonus(bridge, "a", 20, TODAY + dt.timedelta(days=1))
+        bridge.publish_states()
+        self.assertEqual(self._published(bridge, "bonus"), [])
+        self.assertEqual(timer.bonus_minutes("kid"), 0)
+        self.day = TODAY + dt.timedelta(days=1)
+        bridge.publish_states()
+        self.assertEqual(timer.bonus_minutes("kid"), 20)
+
+    def test_button_and_midnight_update_the_broker(self, _):
+        bridge, timer, _ = self._start()
+        self._bonus(bridge, "a", 30)
+        bridge.on_message(bridge.base + "/kid/set/add_bonus", "15")
+        bridge.publish_states()
+        msg = self._published(bridge, "bonus")[-1]
+        self.assertEqual(msg["minutes"], 45)
+        self._bonus(bridge, msg["id"], 45)        # our own message comes back
+        self.assertEqual(timer.bonus_minutes("kid"), 45)
+        self.day = TODAY + dt.timedelta(days=1)
+        bridge.publish_states()
+        msg = self._published(bridge, "bonus")[-1]
+        self.assertEqual((msg["date"], msg["minutes"]), ("2026-11-04", 0))
+
+
+try:
+    import jinja2
+except ImportError:
+    jinja2 = None
+
+
+@unittest.skipUnless(jinja2, "jinja2 is not installed")
+@mock.patch.object(pwd, "getpwnam", return_value=FAKE_PW)
+class HomeAssistantTemplateTests(unittest.TestCase):
+    """The templates for Home Assistant calculate like minertimer."""
+
+    def _render(self, name, now, ent, attrs):
+        path = os.path.join(os.path.dirname(__file__), "..", "homeassistant", name)
+        env = jinja2.Environment()
+
+        def num(v, default=0):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return default
+        env.filters["float"] = num
+        env.filters["round"] = round
+
+        def states(e):
+            return next(v for k, v in ent.items() if e.endswith(k))
+        with open(path, encoding="utf-8") as f:
+            return float(env.from_string(f.read()).render(
+                now=lambda: now, states=states, state_attr=lambda e, a: attrs.get(a)).strip())
+
+    def test_same_result_as_minertimer(self, _):
+        cases = 0
+        for start in (dt.datetime(2026, 11, 3, 15, 0), dt.datetime(2026, 11, 7, 15, 0),
+                      dt.datetime(2026, 11, 3, 19, 45, 30), dt.datetime(2026, 11, 3, 6, 0),
+                      dt.datetime(2026, 11, 3, 23, 59, 30)):
+            for curfew in ("", "20:00-07:00", "14:00-16:00"):
+                for holiday in (False, True):
+                    for used, stop, queued in ((0, False, 0), (10, False, 20), (90, False, 0), (95, False, 15),
+                                               (10, True, 0), (10, True, 25)):
+                        timer, s, clock, store, path = make(CONF, start=start)
+                        day = start.date()
+                        timer.today = lambda day=day: day
+                        timer.clock = lambda start=start: start.timestamp()
+                        timer.cfg.holidays = [(day, day)] if holiday else []
+                        timer.set_override("kid", "curfew", curfew or "-")
+                        st = store.user("kid", day)
+                        st["used"] = used * 60.0
+                        timer.apply_bonus("kid", "a", 5)
+                        if stop:
+                            timer.stop_now("kid")
+                        timer.tick()
+                        snap = dict(timer.snapshot["kid"])     # last state before sleep
+                        total = 5 + queued
+                        ent = {"data_from": snap["date"], "school_day": snap["weekday_minutes"],
+                               "free_day": snap["weekend_minutes"], "bonus_today": total, "curfew": curfew}
+                        shown = self._render("remaining.jinja", start, ent, snap)
+                        timer.apply_bonus("kid", "b", total)   # the Mac wakes up
+                        real = timer.remaining("kid", st) / 60
+                        self.assertAlmostEqual(shown, real, delta=0.11,
+                                               msg=str((start, curfew, holiday, used, stop, queued)))
+                        cases += 1
+        self.assertEqual(cases, 180)
+
+    def test_new_day_starts_fresh_while_the_mac_sleeps(self, _):
+        ent = {"data_from": "2026-11-06", "school_day": "30", "free_day": "60",
+               "bonus_today": "0", "curfew": ""}
+        attrs = {"used_min": 30.1, "forfeit_min": 5, "stopped": True, "bonus_minutes": 10, "holidays": []}
+        sat = dt.datetime(2026, 11, 7, 0, 1)
+        self.assertEqual(self._render("remaining.jinja", sat, ent, attrs), 60)
+        self.assertEqual(self._render("played.jinja", sat, ent, attrs), 0)
+        fri = dt.datetime(2026, 11, 6, 22, 0)
+        self.assertEqual(self._render("played.jinja", fri, ent, attrs), 30.1)
 
 
 class LanguageTests(unittest.TestCase):

@@ -85,11 +85,14 @@ Example dashboard (German UI) with the entities as tiles:
 
 Values changed in Home Assistant stay in effect until the same value is changed in the configuration file. Then the file wins again. If Home Assistant or the broker is unreachable, the limit keeps working with the last known values.
 
-The settings (limit active, school day limit, free day limit, curfew) are retained on the broker. If the Mac is asleep, minertimer applies a change when it wakes up. Bonus today and the buttons only apply at that moment and are not retained. While the Mac sleeps, Home Assistant shows the last known values. Only live values (playing now, running, account), bonus and the buttons are unavailable. The “Mac online” sensor shows whether the Mac is awake.
+The broker keeps the settings (limit active, school day limit, free day limit, curfew) and “Bonus today” (retained). You can **see and change them even while the Mac sleeps**. minertimer applies them when it wakes up. A bonus only counts for its day and is applied only once. After “Stop now”, a higher bonus grants exactly the added minutes. The buttons are not retained and are unavailable while the Mac sleeps. So are measured values such as the play time, which keeps old values from being added during sleep. “Mac online” shows whether the Mac is awake.
+
+To see remaining and played time while the Mac sleeps, create two template sensor helpers in Home Assistant with [`remaining.jinja`](homeassistant/remaining.jinja) and [`played.jinja`](homeassistant/played.jinja). To reset “Bonus today” at midnight even while the Mac sleeps, use an automation at 00:00 that sets the entity to 0 with `number.set_value`.
 
 MQTT topics:
 - state: `minertimer/<mac>/<child>/state` (JSON, retained)
 - commands: `minertimer/<mac>/<child>/set/<field>`
+- bonus today: `…/set/bonus` (JSON `{"id", "date", "minutes"}`, total for the day, retained)
 - availability: `minertimer/<mac>/status`
 
 ## Limits

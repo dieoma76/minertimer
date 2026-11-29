@@ -1,0 +1,4 @@
+{# Played today, also while the Mac sleeps. State of a template sensor helper (unit: min).
+   Do not set a state class: use minertimer's own sensor for statistics. #}
+{% set data = 'sensor.minertimer_my_mac_kid_data_from' %}
+{{ state_attr(data, 'used_min') | float(0) if states(data) == now().date() | string else 0 }}
